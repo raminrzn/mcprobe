@@ -3,7 +3,8 @@
 #' @param action `"info"` (environment), `"echo"` (size of the input received),
 #'   `"sleep"` (wait `seconds`), `"inla"` (install and run INLA in a temporary
 #'   library), `"jags"` (look for the JAGS library) or `"dynamo"` (run the
-#'   hiaR DYNAMO-HIA tutorial; call asynchronously).
+#'   hiaR DYNAMO-HIA tutorial; call asynchronously) or `"impactncd"` (resources
+#'   that IMPACTncd_Engl would need; call asynchronously).
 #' @param seconds Seconds to wait for `action = "sleep"`.
 #' @param x Any data, for `action = "echo"`.
 #' @param ... Ignored.
@@ -18,6 +19,7 @@ model_run <- function(action = "info", seconds = 1, x = NULL, ...) {
          jags = probe_jags(),
          dynamo = probe_dynamo(),
          dynamo_shim = probe_dynamo(case_shim = TRUE),
+         impactncd = probe_impactncd(),
          stop("Unknown action: ", action, call. = FALSE))
 }
 
@@ -216,4 +218,63 @@ probe_dynamo <- function(release_tag = "v3.0.0-beta.1",
        log_tail = if (file.exists(log_file)) utils::tail(readLines(log_file, warn = FALSE), 30) else NULL,
        hiaR_version = tryCatch(as.character(utils::packageVersion("hiaR", lib.loc = lib)),
                                error = function(e) NA))
+}
+
+# Checks what IMPACTncd_Engl (github.com/ChristK/IMPACTncd_Engl, data on
+# Zenodo record 24362170) would need from the executor: disk space and write
+# access, including the /outputs and /synthpop paths the model forces inside
+# Docker; whether files survive between calls; the toolchain; which of its
+# R dependencies are installed or available; and the download speed from
+# Zenodo, timed on one data file that is deleted afterwards.
+probe_impactncd <- function(record = "24362170", max_test_mb = 400) {
+  marker <- "/tmp/mcprobe_impactncd_marker.txt"
+  previous_call <- read_lines(marker)
+  host <- sh("hostname")
+  writeLines(paste(format(Sys.time(), tz = "UTC"), host), marker)
+  dirs <- unique(c("/", "/tmp", Sys.getenv("HOME"), getwd(), tempdir(), "/outputs", "/synthpop"))
+  disk <- lapply(dirs, function(d) list(
+    path = d, exists = dir.exists(d),
+    writable = dir.exists(d) && file.access(d, 2) == 0,
+    df = if (dir.exists(d)) sh(paste("df -h", shQuote(d), "| tail -1")) else NA))
+  pkgs <- c("CKutils", "arrow", "duckdb", "DBI", "igraph", "fst", "qs2", "gamlss", "dqrng",
+            "wrswoR", "mc2d", "data.table", "Rcpp", "BH", "sitmo", "R6", "doParallel", "foreach",
+            "parallelly", "yaml", "zip", "cowplot", "digest", "gh")
+  ip <- utils::installed.packages()
+  av <- tryCatch(utils::available.packages(), error = function(e) NULL)
+  pk <- lapply(pkgs, function(p) list(
+    package = p,
+    installed = if (p %in% rownames(ip)) ip[p, "Version"] else NA,
+    available = if (!is.null(av) && p %in% rownames(av)) av[p, "Version"] else NA))
+  zen <- tryCatch(jsonlite::fromJSON(paste0("https://zenodo.org/api/records/", record)),
+                  error = function(e) list(error = conditionMessage(e)))
+  files <- if (is.data.frame(zen$files)) zen$files else NULL
+  test <- NULL
+  if (!is.null(files)) {
+    sizes <- files$size
+    ok <- which(sizes <= max_test_mb * 1e6)
+    pick <- ok[which.max(sizes[ok])]
+    url <- files$links$self[pick]
+    dest <- tempfile(fileext = ".zip")
+    old <- options(timeout = 1800)
+    t0 <- Sys.time()
+    status <- tryCatch(utils::download.file(url, dest, mode = "wb", quiet = TRUE, method = "libcurl"),
+                       error = function(e) conditionMessage(e))
+    secs <- as.numeric(Sys.time() - t0, units = "secs")
+    options(old)
+    got <- if (file.exists(dest)) file.size(dest) else NA
+    unlink(dest)
+    test <- list(file = files$key[pick], bytes_expected = sizes[pick], bytes_downloaded = got,
+                 status = status, seconds = secs, mb_per_s = got / 1e6 / secs)
+  }
+  list(host = host, previous_call_marker = previous_call, dockerenv = file.exists("/.dockerenv"),
+       github_actions = Sys.getenv("GITHUB_ACTIONS"), user = sh("id"), disk = disk,
+       cores = parallel::detectCores(), meminfo = sh("grep -E 'MemTotal|MemAvailable' /proc/meminfo"),
+       cmake = sh("cmake --version | head -1"), gxx = sh("g++ --version | head -1"),
+       repos = as.list(getOption("repos")), packages = pk,
+       zenodo = list(title = zen$metadata$title, version = zen$metadata$version,
+                     n_files = if (is.null(files)) NA else nrow(files),
+                     total_gb = if (is.null(files)) NA else sum(files$size) / 1e9,
+                     largest_gb = if (is.null(files)) NA else max(files$size) / 1e9,
+                     error = zen$error),
+       download_test = test)
 }

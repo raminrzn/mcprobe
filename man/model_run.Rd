@@ -10,7 +10,8 @@ model_run(action = "info", seconds = 1, x = NULL, ...)
 \item{action}{\code{"info"} (environment), \code{"echo"} (size of the input received),
 \code{"sleep"} (wait \code{seconds}), \code{"inla"} (install and run INLA in a temporary
 library), \code{"jags"} (look for the JAGS library) or \code{"dynamo"} (run the
-hiaR DYNAMO-HIA tutorial; call asynchronously).}
+hiaR DYNAMO-HIA tutorial; call asynchronously) or \code{"impactncd"} (resources
+that IMPACTncd_Engl would need; call asynchronously).}
 
 \item{seconds}{Seconds to wait for \code{action = "sleep"}.}
 
