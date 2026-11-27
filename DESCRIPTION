@@ -1,6 +1,6 @@
 Package: mcprobe
 Title: ModelsCloud Executor Diagnostics (Temporary)
-Version: 0.1.6
+Version: 0.1.7
 Authors@R: person("Ramin", "Rezaeianzadeh", email = "raminrzn@student.ubc.ca",
                   role = c("aut", "cre"))
 Description: Temporary diagnostics for the UBC ModelsCloud executor: R
@@ -14,5 +14,7 @@ License: MIT + file LICENSE
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 7.3.2
-Imports: curl, jsonlite, parallel, remotes, stats, utils, withr, fs
+Imports: curl, jsonlite, parallel, remotes, stats, utils, withr, fs, INLA,
+    splancs
+Remotes: url::https://inla.r-inla-download.org/R/stable/src/contrib/INLA_23.04.24.tar.gz
 URL: https://github.com/raminrzn/mcprobe

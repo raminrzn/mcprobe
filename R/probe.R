@@ -69,6 +69,8 @@ probe_info <- function() {
                    "rjags", "voi", "mgcv", "earth", "dbarts", "mvtnorm", "posterior",
                    "ggplot2", "Matrix", "BCEA", "heemod"),
                  function(p) p %in% rownames(ip), logical(1))),
+    inla_version = if ("INLA" %in% rownames(ip)) ip["INLA", "Version"] else NA,
+    inla_lib = if ("INLA" %in% rownames(ip)) ip["INLA", "LibPath"] else NA,
     packages = paste(ip[, "Package"], ip[, "Version"], collapse = ", "),
     jags_binary = unname(Sys.which("jags")),
     network = list(reachable("https://cloud.r-project.org/src/contrib/PACKAGES"),
