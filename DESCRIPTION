@@ -1,12 +1,13 @@
 Package: mcprobe
 Title: ModelsCloud Executor Diagnostics (Temporary)
-Version: 0.1.5
+Version: 0.1.6
 Authors@R: person("Ramin", "Rezaeianzadeh", email = "raminrzn@student.ubc.ca",
                   role = c("aut", "cre"))
 Description: Temporary diagnostics for the UBC ModelsCloud executor: R
     version, operating system, CPU and memory limits, installed packages,
     network access to package repositories, request size and run time
-    limits, whether INLA and JAGS can be installed and run, and whether the
+    limits, whether INLA (current, or 23.04.24 without GDAL) and JAGS can be
+    installed and run, and whether the
     DYNAMO-HIA engine runs (hiaR tutorial). Written to
     plan a remote version of the voi package.
 License: MIT + file LICENSE

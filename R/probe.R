@@ -2,7 +2,9 @@
 #'
 #' @param action `"info"` (environment), `"echo"` (size of the input received),
 #'   `"sleep"` (wait `seconds`), `"inla"` (install and run INLA in a temporary
-#'   library), `"jags"` (look for the JAGS library) or `"dynamo"` (run the
+#'   library), `"inla_legacy"` (install INLA 23.04.24, which needs no GDAL,
+#'   GEOS or PROJ, into a library kept under /tmp, then run voi's INLA EVPPI;
+#'   call asynchronously), `"jags"` (look for the JAGS library) or `"dynamo"` (run the
 #'   hiaR DYNAMO-HIA tutorial; call asynchronously) or `"impactncd"` (resources
 #'   that IMPACTncd_Engl would need; call asynchronously).
 #' @param seconds Seconds to wait for `action = "sleep"`.
@@ -16,6 +18,7 @@ model_run <- function(action = "info", seconds = 1, x = NULL, ...) {
          echo = probe_echo(x),
          sleep = probe_sleep(seconds),
          inla = probe_inla(),
+         inla_legacy = probe_inla_legacy(),
          jags = probe_jags(),
          dynamo = probe_dynamo(),
          dynamo_shim = probe_dynamo(case_shim = TRUE),
@@ -121,6 +124,95 @@ probe_inla <- function() {
   out$inla_version <- tryCatch(as.character(utils::packageVersion("INLA", lib.loc = lib)),
                                error = function(e) NA)
   out
+}
+
+# INLA 23.04.24 is the last release before INLA imported fmesher, which
+# imports sf and so needs GDAL, GEOS and PROJ, which the executor lacks. Its own
+# dependencies (sp, foreach, Matrix) build without system libraries. This
+# installs it into a fixed library under /tmp, which is kept so that a second
+# call shows whether /tmp survives between calls, then fits a small model,
+# builds an SPDE mesh, and runs voi's INLA EVPPI on voi's chemotherapy example
+# next to the default GAM method.
+probe_inla_legacy <- function(version = "23.04.24") {
+  lib <- "/tmp/mcprobe_inla_legacy_lib"
+  marker <- file.path(lib, "last_call.txt")
+  previous <- list(inla_already_installed = dir.exists(file.path(lib, "INLA")),
+                   voi_already_installed = dir.exists(file.path(lib, "voi")),
+                   previous_call = read_lines(marker))
+  dir.create(lib, showWarnings = FALSE)
+  writeLines(paste(format(Sys.time(), tz = "UTC"), sh("hostname")), marker)
+  .libPaths(c(lib, .libPaths()))
+  cran <- "https://cloud.r-project.org"
+  steps <- list()
+  step <- function(name, expr) {
+    t0 <- Sys.time()
+    warns <- character(0)
+    res <- tryCatch(withCallingHandlers(list(ok = TRUE, value = force(expr)),
+                                        warning = function(w) {
+                                          warns <<- c(warns, conditionMessage(w))
+                                          invokeRestart("muffleWarning")
+                                        }),
+                    error = function(e) list(ok = FALSE, error = conditionMessage(e)))
+    res$warnings <- warns
+    res$seconds <- as.numeric(Sys.time() - t0, units = "secs")
+    steps[[name]] <<- res[setdiff(names(res), "value")]
+    res
+  }
+  have <- function(p) nzchar(system.file(package = p, lib.loc = .libPaths()))
+  deps <- c("sp", "foreach", "splancs")
+  step("install_deps", {
+    miss <- deps[!vapply(deps, have, logical(1))]
+    if (length(miss)) utils::install.packages(miss, lib = lib, repos = cran, quiet = TRUE)
+    miss
+  })
+  if (!have("INLA")) {
+    tarball <- file.path(tempdir(), sprintf("INLA_%s.tar.gz", version))
+    old <- options(timeout = 1800)
+    step("download_inla", {
+      utils::download.file(sprintf("https://inla.r-inla-download.org/R/stable/src/contrib/INLA_%s.tar.gz",
+                                   version), tarball, mode = "wb", quiet = TRUE)
+      file.size(tarball)
+    })
+    options(old)
+    step("install_inla", utils::install.packages(tarball, lib = lib, repos = NULL,
+                                                 type = "source", quiet = TRUE))
+    unlink(tarball)
+  }
+  step("load_inla", loadNamespace("INLA"))
+  inla_info <- list(
+    version = tryCatch(as.character(utils::packageVersion("INLA")), error = function(e) NA),
+    binary = tryCatch(INLA::inla.getOption("inla.call"), error = function(e) conditionMessage(e)))
+  fit <- step("fit", {
+    set.seed(1)
+    d <- data.frame(x = stats::rnorm(100))
+    d$y <- 1 + 2 * d$x + stats::rnorm(100)
+    INLA::inla(y ~ x, data = d)$summary.fixed[, c("mean", "sd")]
+  })
+  mesh <- step("mesh", {
+    set.seed(2)
+    loc <- cbind(stats::runif(200), stats::runif(200))
+    m <- INLA::inla.mesh.2d(loc = loc, max.edge = c(0.1, 0.3), cutoff = 0.02)
+    spde <- INLA::inla.spde2.matern(m, alpha = 2)
+    A <- INLA::inla.spde.make.A(m, loc = loc)
+    c(vertices = m$n, spde_n = spde$n.spde, A_rows = nrow(A), A_cols = ncol(A))
+  })
+  step("install_voi", {
+    if (!have("voi")) utils::install.packages("voi", lib = lib, repos = cran, quiet = TRUE,
+                                              dependencies = c("Depends", "Imports", "LinkingTo"))
+    as.character(utils::packageVersion("voi"))
+  })
+  pars <- c("p_side_effects_t1", "p_side_effects_t2")
+  evppi_inla <- step("evppi_inla", voi::evppi(voi::chemo_nb, voi::chemo_pars, pars = pars,
+                                              method = "inla"))
+  evppi_gam <- step("evppi_gam", voi::evppi(voi::chemo_nb, voi::chemo_pars, pars = pars,
+                                            method = "gam"))
+  list(previous = previous, steps = steps, inla = inla_info,
+       fixed_effects = if (fit$ok) fit$value else NULL,
+       mesh = if (mesh$ok) as.list(mesh$value) else NULL,
+       evppi_inla = if (evppi_inla$ok) evppi_inla$value$evppi else NULL,
+       evppi_gam = if (evppi_gam$ok) evppi_gam$value$evppi else NULL,
+       lib_mb = as.numeric(sh(paste("du -sm", lib, "| cut -f1"))),
+       disk_tmp = sh("df -h /tmp | tail -1"))
 }
 
 probe_jags <- function() {
