@@ -11,7 +11,8 @@ model_run(action = "info", seconds = 1, x = NULL, ...)
 \code{"sleep"} (wait \code{seconds}), \code{"inla"} (install and run INLA in a temporary
 library), \code{"inla_legacy"} (install INLA 23.04.24, which needs no GDAL,
 GEOS or PROJ, into a library kept under /tmp, then run voi's INLA EVPPI;
-call asynchronously), \code{"jags"} (look for the JAGS library) or \code{"dynamo"} (run the
+call asynchronously), \code{"inla_bin"} (permissions of the build-installed
+INLA programs, and a run from a copy in /tmp), \code{"jags"} (look for the JAGS library) or \code{"dynamo"} (run the
 hiaR DYNAMO-HIA tutorial; call asynchronously) or \code{"impactncd"} (resources
 that IMPACTncd_Engl would need; call asynchronously).}
 

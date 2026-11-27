@@ -4,7 +4,8 @@
 #'   `"sleep"` (wait `seconds`), `"inla"` (install and run INLA in a temporary
 #'   library), `"inla_legacy"` (install INLA 23.04.24, which needs no GDAL,
 #'   GEOS or PROJ, into a library kept under /tmp, then run voi's INLA EVPPI;
-#'   call asynchronously), `"jags"` (look for the JAGS library) or `"dynamo"` (run the
+#'   call asynchronously), `"inla_bin"` (permissions of the build-installed
+#'   INLA programs, and a run from a copy in /tmp), `"jags"` (look for the JAGS library) or `"dynamo"` (run the
 #'   hiaR DYNAMO-HIA tutorial; call asynchronously) or `"impactncd"` (resources
 #'   that IMPACTncd_Engl would need; call asynchronously).
 #' @param seconds Seconds to wait for `action = "sleep"`.
@@ -19,6 +20,7 @@ model_run <- function(action = "info", seconds = 1, x = NULL, ...) {
          sleep = probe_sleep(seconds),
          inla = probe_inla(),
          inla_legacy = probe_inla_legacy(),
+         inla_bin = probe_inla_bin(),
          jags = probe_jags(),
          dynamo = probe_dynamo(),
          dynamo_shim = probe_dynamo(case_shim = TRUE),
@@ -215,6 +217,53 @@ probe_inla_legacy <- function(version = "23.04.24") {
        evppi_gam = if (evppi_gam$ok) evppi_gam$value$evppi else NULL,
        lib_mb = as.numeric(sh(paste("du -sm", lib, "| cut -f1"))),
        disk_tmp = sh("df -h /tmp | tail -1"))
+}
+
+# INLA installed at build time (as root, in the site library) loads but its
+# programs fail when jobs run as www-data. This reports the permissions of
+# its program folder and what the programs print, then copies the folder to
+# /tmp, makes it executable, points INLA at the copy and tries again.
+probe_inla_bin <- function() {
+  pkg <- system.file(package = "INLA")
+  bin <- file.path(pkg, "bin", "linux", "64bit")
+  run <- function(cmd) paste(suppressWarnings(system(paste(cmd, "2>&1"), intern = TRUE)),
+                             collapse = "\n")
+  try_inla <- function() {
+    fit <- tryCatch({
+      set.seed(1)
+      d <- data.frame(x = stats::rnorm(100))
+      d$y <- 1 + 2 * d$x + stats::rnorm(100)
+      INLA::inla(y ~ x, data = d)$summary.fixed[, "mean"]
+    }, error = function(e) conditionMessage(e))
+    mesh <- tryCatch({
+      set.seed(2)
+      INLA::inla.mesh.2d(loc = cbind(stats::runif(200), stats::runif(200)),
+                         max.edge = c(0.1, 0.3), cutoff = 0.02)$n
+    }, error = function(e) conditionMessage(e))
+    list(fit = fit, mesh = mesh)
+  }
+  before <- list(
+    id = sh("id"),
+    ls_bin = run(paste("ls -la", shQuote(bin), "| head -20")),
+    ls_first = run(paste("ls -la", shQuote(file.path(bin, "first")), "| head -8")),
+    inla_call = INLA::inla.getOption("inla.call"),
+    fmesher_call = INLA::inla.getOption("fmesher.call"),
+    inla_call_x = file.access(INLA::inla.getOption("inla.call"), 1) == 0,
+    fmesher_call_x = file.access(INLA::inla.getOption("fmesher.call"), 1) == 0,
+    inla_version_out = substr(run(paste(shQuote(INLA::inla.getOption("inla.call")), "-V")), 1, 800),
+    fmesher_out = substr(run(paste(shQuote(INLA::inla.getOption("fmesher.call")), "--help")), 1, 800))
+  before$result <- try_inla()
+  copy <- file.path(tempdir(), "inla_bin")
+  dir.create(copy)
+  ok <- file.copy(bin, copy, recursive = TRUE)
+  sh(paste("chmod -R u+rwx", shQuote(copy)))
+  new_bin <- file.path(copy, "64bit")
+  INLA::inla.setOption(inla.call = file.path(new_bin, basename(INLA::inla.getOption("inla.call"))),
+                       fmesher.call = file.path(new_bin, basename(INLA::inla.getOption("fmesher.call"))))
+  after <- list(copied = ok, mb = as.numeric(sh(paste("du -sm", shQuote(copy), "| cut -f1"))),
+                inla_call = INLA::inla.getOption("inla.call"),
+                result = try_inla())
+  list(before = before, after = after)
 }
 
 probe_jags <- function() {
