@@ -444,11 +444,13 @@ probe_openmalaria <- function(tag = "schema-49.0", n_tests = 4) {
     v
   }
   run <- function(cmd, args, env = character(0), wd = om, timeout = 600) {
-    old <- setwd(wd); on.exit(setwd(old))
-    to <- nzchar(Sys.which("timeout"))
-    out <- tryCatch(suppressWarnings(system2(if (to) "timeout" else cmd,
-                                             if (to) c(timeout, cmd, args) else args,
-                                             stdout = TRUE, stderr = TRUE, env = env)),
+    # A small shell script sets the environment and runs the command, so no
+    # environment is passed through system2().
+    sc <- tempfile(fileext = ".sh", tmpdir = "/tmp")
+    writeLines(c("#!/bin/sh", paste0("cd ", shQuote(wd)),
+                 if (length(env)) paste("export", env),
+                 paste("exec timeout", timeout, shQuote(cmd), paste(shQuote(args), collapse = " "), "2>&1")), sc)
+    out <- tryCatch(suppressWarnings(system(paste("sh", shQuote(sc)), intern = TRUE)),
                     error = function(e) structure(conditionMessage(e), status = -1L))
     list(status = if (is.null(attr(out, "status"))) 0L else attr(out, "status"),
          tail = utils::tail(out, 15))
@@ -467,7 +469,14 @@ probe_openmalaria <- function(tag = "schema-49.0", n_tests = 4) {
   if (!length(hit)) return(c(res, list(stop = "binary not found")))
   bin <- file.path(om, hit[1]); bindir <- dirname(bin)
   Sys.chmod(bin, "755")
-  stage("ldd_before", sh(paste("ldd", shQuote(bin), "2>&1")))
+  stage("ldd_before", run("ldd", bin, wd = om, timeout = 20))
+  stage("sandbox", list(apparmor = read_lines("/proc/self/attr/current"),
+                        mounts = sh("grep -E ' /tmp | / ' /proc/mounts"),
+                        file = run("file", bin, wd = om, timeout = 10),
+                        exec_test = run("/bin/echo", "exec-ok", wd = om, timeout = 10),
+                        copy_test = { file.copy("/bin/echo", file.path(om, "echo_copy"), overwrite = TRUE)
+                                      Sys.chmod(file.path(om, "echo_copy"), "755")
+                                      run(file.path(om, "echo_copy"), "tmp-exec-ok", wd = om, timeout = 10) }))
   stage("system_libs", sh("ldconfig -p 2>/dev/null | grep -E 'gsl|xerces|icuuc|curl-gnutls'"))
   libroot <- file.path(om, "libroot")
   debs <- c("universe/g/gsl/libgsl27_2.7.1+dfsg-6ubuntu2_amd64.deb",
@@ -481,7 +490,8 @@ probe_openmalaria <- function(tag = "schema-49.0", n_tests = 4) {
       if (!file.exists(f)) utils::download.file(paste0("http://archive.ubuntu.com/ubuntu/pool/", d), f,
                                                 mode = "wb", quiet = TRUE)
       if (nzchar(Sys.which("dpkg-deb"))) {
-        log <- c(log, run("dpkg-deb", c("-x", f, libroot), wd = om)$status)
+        r <- run("dpkg-deb", c("-x", f, libroot), wd = om)
+        log <- c(log, paste(basename(f), file.size(f), r$status, paste(r$tail, collapse = " ")))
       } else {
         # A .deb is an ar archive; extract data.tar.* with R and untar it.
         log <- c(log, "no dpkg-deb")
@@ -491,7 +501,7 @@ probe_openmalaria <- function(tag = "schema-49.0", n_tests = 4) {
   })
   libdirs <- unique(dirname(list.files(libroot, pattern = "\\.so", recursive = TRUE, full.names = TRUE)))
   ldenv <- paste0("LD_LIBRARY_PATH=", paste(libdirs, collapse = ":"))
-  stage("ldd_after", sh(paste(ldenv, "ldd", shQuote(bin), "2>&1")))
+  stage("ldd_after", run("ldd", bin, env = ldenv, wd = om, timeout = 20))
   stage("version", run(bin, "--version", ldenv, bindir, 60))
   stage("example", {
     if (!file.exists(file.path(bindir, "example_scenario.xml"))) stop("no example_scenario.xml")
