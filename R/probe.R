@@ -424,118 +424,142 @@ probe_impactncd <- function(record = "24362170", max_test_mb = 400) {
                      error = zen$error),
        download_test = test)
 }
-
 # OpenMalaria (github.com/OpenMalaria-Org/openmalaria, GPL-2.0-or-later):
-# downloads the schema-49.0 Ubuntu 24.04 release binary into /tmp, reports
-# which shared libraries it needs, supplies GSL and Xerces-C from the
-# Ubuntu 24.04 packages (extracted with dpkg-deb, no root), runs the bundled
-# example scenario, then runs a few of the repository's test scenarios at
-# the same tag and compares them with the expected outputs (relative and
-# absolute tolerance 1e-6, as util/compareOutput.py). Every stage is caught,
-# so a failure is reported with the stages before it.
-probe_openmalaria <- function(tag = "schema-49.0", n_tests = 4) {
+# downloads the schema-49.0 Ubuntu 24.04 release binary into /tmp, supplies
+# GSL and Xerces-C from the Ubuntu 24.04 packages, runs the bundled example
+# scenario, then runs repository test scenarios at the same tag and compares
+# them with the expected outputs (relative and absolute tolerance 1e-6, as
+# util/compareOutput.py). The executor refuses a second level of child
+# processes (fork: EAGAIN), so the packages are unpacked in R (ar archive,
+# zstd tarball) instead of with dpkg-deb, and every command runs as a single
+# process with R's own timeout. Every stage is caught, so a failure is
+# reported with the stages before it.
+probe_openmalaria <- function(tag = "schema-49.0",
+                              tests = c("scenarioNoInterv.xml", "scenarioIRS30.xml", "scenario2ITNs.xml",
+                                        "scenarioVecTest.xml", "scenarioSubPopRemoval.xml")) {
   om <- "/tmp/om49"
-  res <- list(tools = list(timeout = unname(Sys.which("timeout")), dpkg_deb = unname(Sys.which("dpkg-deb")),
-                           tar = unname(Sys.which("tar"))))
+  dir.create(om, showWarnings = FALSE)
+  res <- list()
   stage <- function(name, expr) {
     t0 <- Sys.time()
     v <- tryCatch(force(expr), error = function(e) list(error = conditionMessage(e)))
     res[[name]] <<- list(value = v, seconds = as.numeric(Sys.time() - t0, units = "secs"))
     v
   }
-  run <- function(cmd, args, env = character(0), wd = om, timeout = 600) {
-    # A small shell script sets the environment and runs the command, so no
-    # environment is passed through system2().
+  # One child process: sh execs the command, output goes to a log file.
+  run <- function(cmd, args = character(0), env = character(0), wd = om, timeout = 600) {
     sc <- tempfile(fileext = ".sh", tmpdir = "/tmp")
-    writeLines(c("#!/bin/sh", paste0("cd ", shQuote(wd)),
+    log <- tempfile(fileext = ".log", tmpdir = "/tmp")
+    writeLines(c(paste0("cd ", shQuote(wd)),
                  if (length(env)) paste("export", env),
-                 paste("exec timeout", timeout, shQuote(cmd), paste(shQuote(args), collapse = " "), "2>&1")), sc)
-    out <- tryCatch(suppressWarnings(system(paste("sh", shQuote(sc)), intern = TRUE)),
-                    error = function(e) structure(conditionMessage(e), status = -1L))
-    list(status = if (is.null(attr(out, "status"))) 0L else attr(out, "status"),
-         tail = utils::tail(out, 15))
+                 paste("exec", shQuote(cmd), paste(shQuote(args), collapse = " "), ">", shQuote(log), "2>&1")), sc)
+    t0 <- Sys.time()
+    st <- tryCatch(withCallingHandlers(system(paste("sh", shQuote(sc)), timeout = timeout),
+                                       warning = function(w) invokeRestart("muffleWarning")),
+                   error = function(e) paste("error:", conditionMessage(e)))
+    out <- if (file.exists(log)) readLines(log, warn = FALSE) else character(0)
+    unlink(c(sc, log))
+    list(status = st, seconds = as.numeric(Sys.time() - t0, units = "secs"),
+         lines = length(out), tail = utils::tail(out, 12))
   }
+  stage("limits", {
+    pids <- list.files("/proc", pattern = "^[0-9]+$")
+    uid_of <- function(p) tryCatch(sub("^Uid:\\s+(\\d+).*", "\\1",
+                                       grep("^Uid:", readLines(file.path("/proc", p, "status"), warn = FALSE), value = TRUE)),
+                                   error = function(e) NA)
+    st <- readLines("/proc/self/status", warn = FALSE)
+    list(limits = grep("processes|address space|open files", readLines("/proc/self/limits", warn = FALSE), value = TRUE),
+         pids_max = read_lines("/sys/fs/cgroup/pids.max"), pids_current = read_lines("/sys/fs/cgroup/pids.current"),
+         n_processes = length(pids), uids = as.list(table(vapply(pids, uid_of, character(1)))),
+         self = grep("^(Uid|Threads|VmRSS|VmPeak)", st, value = TRUE),
+         zstd = unname(extSoftVersion()["zstd"]),
+         memory_max = read_lines("/sys/fs/cgroup/memory.max"))
+  })
   base <- paste0("https://github.com/OpenMalaria-Org/openmalaria/releases/download/", tag)
   stage("download_release", {
-    dir.create(om, showWarnings = FALSE)
     f <- file.path(om, "om.tar.gz")
     if (!file.exists(f)) utils::download.file(paste0(base, "/openMalaria-ubuntu-24.04.tar.gz"), f,
                                               mode = "wb", quiet = TRUE)
-    utils::untar(f, exdir = om)
-    list(bytes = file.size(f), files = utils::head(list.files(om, recursive = TRUE), 40))
+    utils::untar(f, exdir = om, tar = "internal")
+    list(bytes = file.size(f), sha256 = unname(tools::sha256sum(f)))
   })
   files <- list.files(om, recursive = TRUE)
   hit <- files[basename(files) == "openMalaria"]
   if (!length(hit)) return(c(res, list(stop = "binary not found")))
   bin <- file.path(om, hit[1]); bindir <- dirname(bin)
   Sys.chmod(bin, "755")
-  stage("ldd_before", run("ldd", bin, wd = om, timeout = 20))
-  stage("sandbox", list(apparmor = read_lines("/proc/self/attr/current"),
-                        mounts = sh("grep -E ' /tmp | / ' /proc/mounts"),
-                        file = run("file", bin, wd = om, timeout = 10),
-                        exec_test = run("/bin/echo", "exec-ok", wd = om, timeout = 10),
-                        copy_test = { file.copy("/bin/echo", file.path(om, "echo_copy"), overwrite = TRUE)
-                                      Sys.chmod(file.path(om, "echo_copy"), "755")
-                                      run(file.path(om, "echo_copy"), "tmp-exec-ok", wd = om, timeout = 10) }))
-  stage("system_libs", sh("ldconfig -p 2>/dev/null | grep -E 'gsl|xerces|icuuc|curl-gnutls'"))
   libroot <- file.path(om, "libroot")
   debs <- c("universe/g/gsl/libgsl27_2.7.1+dfsg-6ubuntu2_amd64.deb",
             "universe/g/gsl/libgslcblas0_2.7.1+dfsg-6ubuntu2_amd64.deb",
             "universe/x/xerces-c/libxerces-c3.2t64_3.2.4+debian-1.2ubuntu2_amd64.deb")
+  # A .deb is an ar archive holding debian-binary, control.tar.* and data.tar.*.
+  deb_data <- function(deb) {
+    con <- file(deb, "rb"); on.exit(close(con))
+    if (!identical(readChar(con, 8, useBytes = TRUE), "!<arch>\n")) stop("not an ar archive")
+    repeat {
+      h <- readBin(con, "raw", 60)
+      if (length(h) < 60) stop("no data.tar member")
+      name <- sub("/$", "", trimws(rawToChar(h[1:16])))
+      size <- as.numeric(trimws(rawToChar(h[49:58])))
+      body <- readBin(con, "raw", size)
+      if (size %% 2 == 1) readBin(con, "raw", 1)
+      if (startsWith(name, "data.tar")) return(list(name = name, body = body))
+    }
+  }
   stage("fetch_libs", {
     dir.create(libroot, showWarnings = FALSE)
-    log <- character(0)
-    for (d in debs) {
+    lapply(debs, function(d) tryCatch({
       f <- file.path(om, basename(d))
       if (!file.exists(f)) utils::download.file(paste0("http://archive.ubuntu.com/ubuntu/pool/", d), f,
                                                 mode = "wb", quiet = TRUE)
-      if (nzchar(Sys.which("dpkg-deb"))) {
-        r <- run("dpkg-deb", c("-x", f, libroot), wd = om)
-        log <- c(log, paste(basename(f), file.size(f), r$status, paste(r$tail, collapse = " ")))
-      } else {
-        # A .deb is an ar archive; extract data.tar.* with R and untar it.
-        log <- c(log, "no dpkg-deb")
-      }
-    }
-    list(status = log, libs = list.files(libroot, pattern = "\\.so", recursive = TRUE))
+      m <- deb_data(f)
+      tarf <- file.path(om, paste0(basename(d), ".tar"))
+      how <- if (grepl("\\.zst$", m$name)) {
+        tryCatch({ writeBin(memDecompress(m$body, "zstd"), tarf); "memDecompress zstd" },
+                 error = function(e) {
+                   # Frames without a stored content size: stream through a zstdfile connection.
+                   zf <- file.path(om, paste0(basename(d), ".tar.zst")); writeBin(m$body, zf)
+                   con <- zstdfile(zf, "rb"); on.exit(close(con))
+                   out <- file(tarf, "wb")
+                   repeat { b <- readBin(con, "raw", 1e6); if (!length(b)) break; writeBin(b, out) }
+                   close(out)
+                   paste("zstdfile (memDecompress:", conditionMessage(e), ")")
+                 })
+      } else { writeBin(m$body, tarf); "as is" }
+      utils::untar(tarf, exdir = libroot, tar = "internal")
+      list(deb = basename(d), bytes = file.size(f), sha256 = unname(tools::sha256sum(f)), member = m$name, how = how)
+    }, error = function(e) list(deb = basename(d), error = conditionMessage(e))))
   })
-  libdirs <- unique(dirname(list.files(libroot, pattern = "\\.so", recursive = TRUE, full.names = TRUE)))
-  ldenv <- paste0("LD_LIBRARY_PATH=", paste(libdirs, collapse = ":"))
-  stage("ldd_after", run("ldd", bin, env = ldenv, wd = om, timeout = 20))
+  libs <- list.files(libroot, pattern = "\\.so", recursive = TRUE, full.names = TRUE)
+  res$libs <- sub(paste0(libroot, "/"), "", libs, fixed = TRUE)
+  ldenv <- paste0("LD_LIBRARY_PATH=", paste(unique(dirname(libs)), collapse = ":"))
+  stage("loader_trace", run(bin, env = c(ldenv, "LD_TRACE_LOADED_OBJECTS=1"), wd = bindir, timeout = 20))
   stage("version", run(bin, "--version", ldenv, bindir, 60))
   stage("example", {
-    if (!file.exists(file.path(bindir, "example_scenario.xml"))) stop("no example_scenario.xml")
     r <- run(bin, c("--scenario", "example_scenario.xml", "--resource-path", ".", "--output",
                     "example_output.txt"), ldenv, bindir, 900)
     out <- file.path(bindir, "example_output.txt")
-    list(status = r$status, tail = r$tail,
-         output_lines = if (file.exists(out)) length(readLines(out)) else NA,
-         output_head = if (file.exists(out)) utils::head(readLines(out), 5) else NULL)
+    c(r, list(output_lines = if (file.exists(out)) length(readLines(out)) else NA))
   })
   stage("tests", {
-    api <- jsonlite::fromJSON(paste0("https://api.github.com/repos/OpenMalaria-Org/openmalaria/contents/test?ref=", tag))
-    sc <- api[grepl("^scenario.*\\.xml$", api$name), c("name", "size")]
-    sc <- sc[order(sc$size), ][seq_len(min(n_tests, nrow(sc))), ]
     raw <- paste0("https://raw.githubusercontent.com/OpenMalaria-Org/openmalaria/", tag, "/test/")
     td <- file.path(om, "test"); dir.create(td, showWarnings = FALSE)
-    for (f in c("densities.csv", "autoRegressionParameters.csv")) {
+    for (f in c("densities.csv", "autoRegressionParameters.csv"))
       if (file.exists(file.path(bindir, f))) file.copy(file.path(bindir, f), td, overwrite = TRUE)
-    }
     xsd <- list.files(bindir, pattern = "^scenario_.*\\.xsd$", full.names = TRUE)
     if (length(xsd)) {
       file.copy(xsd[1], file.path(td, "scenario_current.xsd"), overwrite = TRUE)
       file.copy(xsd[1], td, overwrite = TRUE)
     }
-    lapply(sc$name, function(nm) tryCatch({
+    lapply(tests, function(nm) tryCatch({
       id <- sub("^scenario(.*)\\.xml$", "\\1", nm)
       utils::download.file(paste0(raw, nm), file.path(td, nm), quiet = TRUE)
       exp_ok <- tryCatch({ utils::download.file(paste0(raw, "expected/output", id, ".txt"),
                                                 file.path(td, paste0("expected_", id, ".txt")), quiet = TRUE); TRUE },
                          error = function(e) FALSE)
       outf <- paste0("out_", id, ".txt")
-      t0 <- Sys.time()
+      unlink(file.path(td, outf))
       r <- run(bin, c("--scenario", nm, "--resource-path", ".", "--output", outf), ldenv, td, 900)
-      secs <- as.numeric(Sys.time() - t0, units = "secs")
       cmp <- NULL
       if (exp_ok && file.exists(file.path(td, outf))) {
         a <- utils::read.table(file.path(td, outf), sep = "\t")
@@ -547,8 +571,8 @@ probe_openmalaria <- function(tag = "schema-49.0", n_tests = 4) {
         cmp <- list(expected_rows = nrow(b), output_rows = nrow(a), mismatches = sum(bad),
                     max_abs_diff = suppressWarnings(max(abs(va - vb), na.rm = TRUE)))
       }
-      list(scenario = nm, size = sc$size[sc$name == nm], status = r$status, seconds = secs,
-           expected_found = exp_ok, comparison = cmp, tail = if (!identical(r$status, 0L)) r$tail else NULL)
+      list(scenario = nm, status = r$status, seconds = r$seconds, expected_found = exp_ok,
+           comparison = cmp, tail = if (!identical(r$status, 0L)) r$tail else NULL)
     }, error = function(e) list(scenario = nm, error = conditionMessage(e))))
   })
   res$disk <- sh("df -h /tmp | tail -1")
