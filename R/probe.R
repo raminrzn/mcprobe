@@ -7,7 +7,9 @@
 #'   call asynchronously), `"inla_bin"` (permissions of the build-installed
 #'   INLA programs, and a run from a copy in /tmp), `"jags"` (look for the JAGS library) or `"dynamo"` (run the
 #'   hiaR DYNAMO-HIA tutorial; call asynchronously) or `"impactncd"` (resources
-#'   that IMPACTncd_Engl would need; call asynchronously).
+#'   that IMPACTncd_Engl would need; call asynchronously) or `"openmalaria"`
+#'   (run the OpenMalaria release binary and some of its reference tests;
+#'   call asynchronously).
 #' @param seconds Seconds to wait for `action = "sleep"`.
 #' @param x Any data, for `action = "echo"`.
 #' @param ... Ignored.
@@ -25,6 +27,7 @@ model_run <- function(action = "info", seconds = 1, x = NULL, ...) {
          dynamo = probe_dynamo(),
          dynamo_shim = probe_dynamo(case_shim = TRUE),
          impactncd = probe_impactncd(),
+         openmalaria = probe_openmalaria(),
          stop("Unknown action: ", action, call. = FALSE))
 }
 
@@ -420,4 +423,119 @@ probe_impactncd <- function(record = "24362170", max_test_mb = 400) {
                      largest_gb = if (is.null(files)) NA else max(files$size) / 1e9,
                      error = zen$error),
        download_test = test)
+}
+
+# OpenMalaria (github.com/OpenMalaria-Org/openmalaria, GPL-2.0-or-later):
+# downloads the schema-49.0 Ubuntu 24.04 release binary into /tmp, reports
+# which shared libraries it needs, supplies GSL and Xerces-C from the
+# Ubuntu 24.04 packages (extracted with dpkg-deb, no root), runs the bundled
+# example scenario, then runs a few of the repository's test scenarios at
+# the same tag and compares them with the expected outputs (relative and
+# absolute tolerance 1e-6, as util/compareOutput.py).
+probe_openmalaria <- function(tag = "schema-49.0", n_tests = 4) {
+  om <- "/tmp/om49"
+  dir.create(om, showWarnings = FALSE)
+  steps <- list()
+  step <- function(name, expr) {
+    t0 <- Sys.time()
+    res <- tryCatch(list(ok = TRUE, value = force(expr)),
+                    error = function(e) list(ok = FALSE, error = conditionMessage(e)))
+    res$seconds <- as.numeric(Sys.time() - t0, units = "secs")
+    steps[[name]] <<- res[setdiff(names(res), "value")]
+    res
+  }
+  run <- function(cmd, args, env = character(0), wd = om, timeout = 600) {
+    old <- setwd(wd); on.exit(setwd(old))
+    out <- suppressWarnings(system2("timeout", c(timeout, cmd, args), stdout = TRUE, stderr = TRUE,
+                                    env = env))
+    list(status = attr(out, "status"), tail = utils::tail(out, 15))
+  }
+  base <- paste0("https://github.com/OpenMalaria-Org/openmalaria/releases/download/", tag)
+  step("download_release", {
+    f <- file.path(om, "om.tar.gz")
+    if (!file.exists(f)) utils::download.file(paste0(base, "/openMalaria-ubuntu-24.04.tar.gz"), f,
+                                              mode = "wb", quiet = TRUE)
+    utils::untar(f, exdir = om)
+    file.size(f)
+  })
+  files <- list.files(om, recursive = TRUE)
+  bin <- file.path(om, files[basename(files) == "openMalaria"][1])
+  bindir <- dirname(bin)
+  Sys.chmod(bin, "755")
+  ldd_before <- sh(paste("ldd", shQuote(bin), "2>&1"))
+  system_libs <- sh("ldconfig -p | grep -E 'gsl|xerces|icuuc|curl-gnutls' ")
+  libroot <- file.path(om, "libroot")
+  debs <- c("universe/g/gsl/libgsl27_2.7.1+dfsg-6ubuntu2_amd64.deb",
+            "universe/g/gsl/libgslcblas0_2.7.1+dfsg-6ubuntu2_amd64.deb",
+            "universe/x/xerces-c/libxerces-c3.2t64_3.2.4+debian-1.2ubuntu2_amd64.deb")
+  step("fetch_libs", {
+    dir.create(libroot, showWarnings = FALSE)
+    for (d in debs) {
+      f <- file.path(om, basename(d))
+      if (!file.exists(f)) utils::download.file(paste0("http://archive.ubuntu.com/ubuntu/pool/", d), f,
+                                                mode = "wb", quiet = TRUE)
+      st <- system2("dpkg-deb", c("-x", f, libroot), stdout = TRUE, stderr = TRUE)
+    }
+    list.files(libroot, pattern = "\\.so", recursive = TRUE)
+  })
+  libdirs <- unique(dirname(list.files(libroot, pattern = "\\.so", recursive = TRUE, full.names = TRUE)))
+  ldenv <- paste0("LD_LIBRARY_PATH=", paste(libdirs, collapse = ":"))
+  ldd_after <- sh(paste(ldenv, "ldd", shQuote(bin), "2>&1"))
+  version <- run(bin, "--version", ldenv, bindir, 60)
+  example <- NULL
+  if (file.exists(file.path(bindir, "example_scenario.xml"))) {
+    step("example_run", {
+      r <- run(bin, c("--scenario", "example_scenario.xml", "--resource-path", ".", "--output",
+                      "example_output.txt"), ldenv, bindir, 900)
+      out <- file.path(bindir, "example_output.txt")
+      example <<- list(status = r$status, tail = r$tail, output_lines = if (file.exists(out)) length(readLines(out)) else NA,
+                       output_head = if (file.exists(out)) utils::head(readLines(out), 5) else NULL)
+      r$status
+    })
+  }
+  # Repository test scenarios at the same tag, smallest first.
+  tests <- NULL
+  step("tests", {
+    api <- jsonlite::fromJSON(paste0("https://api.github.com/repos/OpenMalaria-Org/openmalaria/contents/test?ref=", tag))
+    sc <- api[grepl("^scenario.*\\.xml$", api$name), c("name", "size")]
+    sc <- sc[order(sc$size), ][seq_len(min(n_tests, nrow(sc))), ]
+    raw <- paste0("https://raw.githubusercontent.com/OpenMalaria-Org/openmalaria/", tag, "/test/")
+    td <- file.path(om, "test"); dir.create(td, showWarnings = FALSE)
+    for (f in c("densities.csv", "autoRegressionParameters.csv")) {
+      if (file.exists(file.path(bindir, f))) file.copy(file.path(bindir, f), td, overwrite = TRUE)
+    }
+    xsd <- list.files(bindir, pattern = "^scenario_.*\\.xsd$", full.names = TRUE)
+    if (length(xsd)) file.copy(xsd[1], file.path(td, "scenario_current.xsd"), overwrite = TRUE)
+    if (length(xsd)) file.copy(xsd[1], td, overwrite = TRUE)
+    res <- lapply(sc$name, function(nm) {
+      id <- sub("^scenario(.*)\\.xml$", "\\1", nm)
+      utils::download.file(paste0(raw, nm), file.path(td, nm), quiet = TRUE)
+      exp_ok <- tryCatch({ utils::download.file(paste0(raw, "expected/output", id, ".txt"),
+                                                file.path(td, paste0("expected_", id, ".txt")), quiet = TRUE); TRUE },
+                         error = function(e) FALSE)
+      outf <- paste0("out_", id, ".txt")
+      t0 <- Sys.time()
+      r <- run(bin, c("--scenario", nm, "--resource-path", ".", "--output", outf), ldenv, td, 900)
+      secs <- as.numeric(Sys.time() - t0, units = "secs")
+      cmp <- NA; nrow_out <- NA
+      if (exp_ok && file.exists(file.path(td, outf))) {
+        a <- utils::read.table(file.path(td, outf), sep = "\t")
+        b <- utils::read.table(file.path(td, paste0("expected_", id, ".txt")), sep = "\t")
+        nrow_out <- nrow(a)
+        key <- function(d) paste(d[[1]], d[[2]], d[[3]])
+        m <- match(key(b), key(a))
+        va <- a[[4]][m]; vb <- b[[4]]
+        bad <- is.na(m) | !(abs(va - vb) <= 1e-6 * pmax(abs(va), abs(vb)) | abs(va - vb) <= 1e-6)
+        cmp <- list(expected_rows = nrow(b), output_rows = nrow(a), mismatches = sum(bad),
+                    max_abs_diff = suppressWarnings(max(abs(va - vb), na.rm = TRUE)))
+      }
+      list(scenario = nm, size = sc$size[sc$name == nm], status = r$status, seconds = secs,
+           expected_found = exp_ok, comparison = cmp, tail = if (!identical(r$status, NULL) && !identical(r$status, 0L)) r$tail else NULL)
+    })
+    tests <<- res
+    length(res)
+  })
+  list(steps = steps, binary = bin, files = utils::head(files, 40), ldd_before = ldd_before,
+       system_libs = system_libs, ldd_after = ldd_after, version = version, example = example,
+       tests = tests, disk = sh("df -h /tmp | tail -1"))
 }
